@@ -18,8 +18,60 @@ const ACTIONS = [
     'PAUSE',
     'RESUME',
     'END_INNINGS',
+    'END_MATCH',
     'ABANDON',
 ];
+function cleanUmpire(val) {
+    if (!val || typeof val !== 'object')
+        return null;
+    const name = typeof val.name === 'string' ? val.name.trim() : '';
+    if (!name)
+        return null;
+    return {
+        name,
+        teamId: typeof val.teamId === 'string' && val.teamId.trim() ? val.teamId.trim() : null,
+        teamName: typeof val.teamName === 'string' && val.teamName.trim() ? val.teamName.trim() : null,
+        playerId: typeof val.playerId === 'string' && val.playerId.trim() ? val.playerId.trim() : null,
+    };
+}
+async function validateUmpires(mainUmpire, legUmpire, teamAId, teamBId, currentMatchId) {
+    if (mainUmpire?.teamId) {
+        if (mainUmpire.teamId === teamAId || mainUmpire.teamId === teamBId) {
+            return 'Main Umpire cannot be from either of the playing teams';
+        }
+    }
+    if (legUmpire?.teamId) {
+        if (legUmpire.teamId === teamAId || legUmpire.teamId === teamBId) {
+            return 'Leg Umpire cannot be from either of the playing teams';
+        }
+    }
+    if (mainUmpire?.teamId && legUmpire?.teamId && mainUmpire.teamId === legUmpire.teamId) {
+        return 'Main Umpire and Leg Umpire must be selected from two different teams';
+    }
+    // Check if either umpire belongs to a team currently playing in an active live match
+    const umpireTeamIds = [mainUmpire?.teamId, legUmpire?.teamId].filter(Boolean);
+    if (umpireTeamIds.length > 0) {
+        const liveMatches = await db_1.db.match.findMany({
+            where: {
+                status: { in: ['LIVE', 'PAUSED'] },
+            },
+        });
+        const liveTeamIds = new Set();
+        for (const lm of liveMatches) {
+            if (lm.id !== currentMatchId) {
+                liveTeamIds.add(lm.teamAId);
+                liveTeamIds.add(lm.teamBId);
+            }
+        }
+        if (mainUmpire?.teamId && liveTeamIds.has(mainUmpire.teamId)) {
+            return `Main Umpire belongs to a team (${mainUmpire.teamName || 'team'}) currently playing in an active live match`;
+        }
+        if (legUmpire?.teamId && liveTeamIds.has(legUmpire.teamId)) {
+            return `Leg Umpire belongs to a team (${legUmpire.teamName || 'team'}) currently playing in an active live match`;
+        }
+    }
+    return null;
+}
 // GET /api/matches - List all matches
 router.get('/', async (req, res) => {
     try {
@@ -52,10 +104,10 @@ router.post('/', async (req, res) => {
         return (0, api_utils_1.sendFail)(res, 'Team A not found', 404);
     if (!b)
         return (0, api_utils_1.sendFail)(res, 'Team B not found', 404);
-    const format = rawFormat && ['T10', 'T20', 'ODI', 'CUSTOM'].includes(rawFormat) ? rawFormat : 'T20';
+    const format = rawFormat && ['T10', 'T20', 'ODI', 'CUSTOM'].includes(rawFormat) ? rawFormat : 'CUSTOM';
     let totalOvers;
-    if (format === 'CUSTOM') {
-        totalOvers = Math.floor(Number(rawOvers ?? 0));
+    if (format === 'CUSTOM' || !cricket_1.FORMAT_OVERS[format]) {
+        totalOvers = Math.floor(Number(rawOvers ?? 16));
         if (!Number.isInteger(totalOvers) || totalOvers < 1 || totalOvers > 50) {
             return (0, api_utils_1.sendFail)(res, 'Custom overs must be between 1 and 50');
         }
@@ -73,6 +125,29 @@ router.post('/', async (req, res) => {
     const matchDate = req.body?.matchDate ? new Date(req.body.matchDate) : new Date();
     const playingXIA = Array.isArray(req.body?.playingXIA) ? req.body.playingXIA : [];
     const playingXIB = Array.isArray(req.body?.playingXIB) ? req.body.playingXIB : [];
+    const rawMaxOversPerBowler = req.body?.maxOversPerBowler;
+    let maxOversPerBowler = null;
+    if (rawMaxOversPerBowler !== undefined && rawMaxOversPerBowler !== null && rawMaxOversPerBowler !== '') {
+        const val = Math.floor(Number(rawMaxOversPerBowler));
+        if (!Number.isInteger(val) || val < 1 || val > 20) {
+            return (0, api_utils_1.sendFail)(res, 'Max overs per bowler must be between 1 and 20');
+        }
+        maxOversPerBowler = val;
+    }
+    const rawMaxBowlersWithMax = req.body?.maxBowlersWithMaxOvers;
+    let maxBowlersWithMaxOvers = null;
+    if (rawMaxBowlersWithMax !== undefined && rawMaxBowlersWithMax !== null && rawMaxBowlersWithMax !== '') {
+        const val = Math.floor(Number(rawMaxBowlersWithMax));
+        if (!Number.isInteger(val) || val < 1 || val > 10) {
+            return (0, api_utils_1.sendFail)(res, 'Max bowlers with max overs must be between 1 and 10');
+        }
+        maxBowlersWithMaxOvers = val;
+    }
+    const mainUmpire = cleanUmpire(req.body?.mainUmpire);
+    const legUmpire = cleanUmpire(req.body?.legUmpire);
+    const umpireErr = await validateUmpires(mainUmpire, legUmpire, teamAId, teamBId);
+    if (umpireErr)
+        return (0, api_utils_1.sendFail)(res, umpireErr);
     const match = await db_1.db.match.create({
         data: {
             teamAId,
@@ -84,6 +159,10 @@ router.post('/', async (req, res) => {
             playingXIB,
             format,
             totalOvers,
+            maxOversPerBowler,
+            maxBowlersWithMaxOvers,
+            mainUmpire,
+            legUmpire,
             venue: typeof venue === 'string' ? venue.trim() || null : null,
             status: 'SCHEDULED',
             scorecardStatus: 'DRAFT',
@@ -157,6 +236,45 @@ router.patch('/:id', async (req, res) => {
     else {
         totalOvers = match.totalOvers;
     }
+    let maxOversPerBowlerUpdate = undefined;
+    if (body.maxOversPerBowler !== undefined) {
+        if (body.maxOversPerBowler === null || body.maxOversPerBowler === '' || body.maxOversPerBowler === 0) {
+            maxOversPerBowlerUpdate = null;
+        }
+        else {
+            const val = Math.floor(Number(body.maxOversPerBowler));
+            if (!Number.isInteger(val) || val < 1 || val > 20) {
+                return (0, api_utils_1.sendFail)(res, 'Max overs per bowler must be between 1 and 20');
+            }
+            maxOversPerBowlerUpdate = val;
+        }
+    }
+    let maxBowlersWithMaxUpdate = undefined;
+    if (body.maxBowlersWithMaxOvers !== undefined) {
+        if (body.maxBowlersWithMaxOvers === null || body.maxBowlersWithMaxOvers === '' || body.maxBowlersWithMaxOvers === 0) {
+            maxBowlersWithMaxUpdate = null;
+        }
+        else {
+            const val = Math.floor(Number(body.maxBowlersWithMaxOvers));
+            if (!Number.isInteger(val) || val < 1 || val > 10) {
+                return (0, api_utils_1.sendFail)(res, 'Max bowlers with max overs must be between 1 and 10');
+            }
+            maxBowlersWithMaxUpdate = val;
+        }
+    }
+    let mainUmpireUpdate = undefined;
+    let legUmpireUpdate = undefined;
+    if (body.mainUmpire !== undefined)
+        mainUmpireUpdate = cleanUmpire(body.mainUmpire);
+    if (body.legUmpire !== undefined)
+        legUmpireUpdate = cleanUmpire(body.legUmpire);
+    if (mainUmpireUpdate !== undefined || legUmpireUpdate !== undefined || body.teamAId || body.teamBId) {
+        const effMain = mainUmpireUpdate !== undefined ? mainUmpireUpdate : cleanUmpire(match.mainUmpire);
+        const effLeg = legUmpireUpdate !== undefined ? legUmpireUpdate : cleanUmpire(match.legUmpire);
+        const umpireErr = await validateUmpires(effMain, effLeg, teamAId, teamBId, id);
+        if (umpireErr)
+            return (0, api_utils_1.sendFail)(res, umpireErr);
+    }
     const updated = await db_1.db.match.update({
         where: { id },
         data: {
@@ -165,6 +283,10 @@ router.patch('/:id', async (req, res) => {
             totalOvers,
             teamAId,
             teamBId,
+            ...(maxOversPerBowlerUpdate !== undefined ? { maxOversPerBowler: maxOversPerBowlerUpdate } : {}),
+            ...(maxBowlersWithMaxUpdate !== undefined ? { maxBowlersWithMaxOvers: maxBowlersWithMaxUpdate } : {}),
+            ...(mainUmpireUpdate !== undefined ? { mainUmpire: mainUmpireUpdate } : {}),
+            ...(legUmpireUpdate !== undefined ? { legUmpire: legUmpireUpdate } : {}),
             ...(body.seasonId !== undefined ? { seasonId: body.seasonId || null } : {}),
             ...(body.tournamentId !== undefined ? { tournamentId: body.tournamentId || null } : {}),
             ...(body.matchDate !== undefined ? { matchDate: body.matchDate ? new Date(body.matchDate) : null } : {}),
@@ -174,6 +296,17 @@ router.patch('/:id', async (req, res) => {
             ...(Array.isArray(body.playerStatuses) ? { playerStatuses: body.playerStatuses } : {}),
         },
     });
+    if (mainUmpireUpdate !== undefined || legUmpireUpdate !== undefined) {
+        const activeInn = await db_1.Innings.findOne({ matchId: id, number: match.currentInnings });
+        if (activeInn) {
+            await db_1.Innings.findByIdAndUpdate(activeInn._id, {
+                $set: {
+                    ...(mainUmpireUpdate !== undefined ? { mainUmpire: mainUmpireUpdate } : {}),
+                    ...(legUmpireUpdate !== undefined ? { legUmpire: legUmpireUpdate } : {}),
+                },
+            });
+        }
+    }
     await (0, match_service_1.emitMatchUpdate)(updated.id);
     return (0, api_utils_1.sendOk)(res, (await (0, match_service_1.buildMatchPayload)(updated.id)) ?? updated);
 });
@@ -224,11 +357,21 @@ router.post('/:id/start', async (req, res) => {
         const match = await db_1.db.match.findUnique({ where: { id } });
         if (!match)
             return (0, api_utils_1.sendFail)(res, 'Match not found', 404);
+        const rawBody = req.body ?? {};
+        const mainUmpire = rawBody.mainUmpire !== undefined ? cleanUmpire(rawBody.mainUmpire) : undefined;
+        const legUmpire = rawBody.legUmpire !== undefined ? cleanUmpire(rawBody.legUmpire) : undefined;
+        if (mainUmpire !== undefined || legUmpire !== undefined) {
+            const effMain = mainUmpire !== undefined ? mainUmpire : cleanUmpire(match.mainUmpire);
+            const effLeg = legUmpire !== undefined ? legUmpire : cleanUmpire(match.legUmpire);
+            const umpireErr = await validateUmpires(effMain, effLeg, match.teamAId, match.teamBId, id);
+            if (umpireErr)
+                return (0, api_utils_1.sendFail)(res, umpireErr);
+        }
         if (match.status === 'INNINGS_BREAK') {
-            await (0, match_service_1.startInnings2)(id, req.body ?? {});
+            await (0, match_service_1.startInnings2)(id, rawBody);
         }
         else {
-            await (0, match_service_1.startMatch)(id, req.body ?? {});
+            await (0, match_service_1.startMatch)(id, rawBody);
         }
         return (0, api_utils_1.sendOk)(res, await (0, match_service_1.buildMatchPayload)(id));
     }
@@ -246,7 +389,7 @@ router.post('/:id/ball', async (req, res) => {
     const { id } = req.params;
     const body = req.body ?? {};
     try {
-        await (0, match_service_1.recordBall)(id, {
+        const payload = await (0, match_service_1.recordBall)(id, {
             runsOffBat: Number(body.runsOffBat ?? 0),
             extraType: (body.extraType ?? null),
             extraRuns: Number(body.extraRuns ?? 0),
@@ -254,7 +397,7 @@ router.post('/:id/ball', async (req, res) => {
             dismissedId: body.dismissedId ?? null,
             assistId: body.assistId ?? null,
         });
-        return (0, api_utils_1.sendOk)(res, await (0, match_service_1.buildMatchPayload)(id));
+        return (0, api_utils_1.sendOk)(res, payload);
     }
     catch (e) {
         if (e instanceof match_service_1.MatchError)
@@ -273,8 +416,8 @@ router.post('/:id/action', async (req, res) => {
     if (!action || !ACTIONS.includes(action))
         return (0, api_utils_1.sendFail)(res, 'Unknown action');
     try {
-        await (0, match_service_1.applyAction)(id, action, { playerId: body.playerId });
-        return (0, api_utils_1.sendOk)(res, await (0, match_service_1.buildMatchPayload)(id));
+        const payload = await (0, match_service_1.applyAction)(id, action, { playerId: body.playerId });
+        return (0, api_utils_1.sendOk)(res, payload);
     }
     catch (e) {
         if (e instanceof match_service_1.MatchError)
@@ -289,8 +432,8 @@ router.post('/:id/undo', async (req, res) => {
         return (0, api_utils_1.unauthorized)(res);
     const { id } = req.params;
     try {
-        await (0, match_service_1.undoLastBall)(id);
-        return (0, api_utils_1.sendOk)(res, await (0, match_service_1.buildMatchPayload)(id));
+        const payload = await (0, match_service_1.undoLastBall)(id);
+        return (0, api_utils_1.sendOk)(res, payload);
     }
     catch (e) {
         if (e instanceof match_service_1.MatchError)

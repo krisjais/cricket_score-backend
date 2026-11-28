@@ -1,37 +1,4 @@
 "use strict";
-var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
-    if (k2 === undefined) k2 = k;
-    var desc = Object.getOwnPropertyDescriptor(m, k);
-    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
-      desc = { enumerable: true, get: function() { return m[k]; } };
-    }
-    Object.defineProperty(o, k2, desc);
-}) : (function(o, m, k, k2) {
-    if (k2 === undefined) k2 = k;
-    o[k2] = m[k];
-}));
-var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
-    Object.defineProperty(o, "default", { enumerable: true, value: v });
-}) : function(o, v) {
-    o["default"] = v;
-});
-var __importStar = (this && this.__importStar) || (function () {
-    var ownKeys = function(o) {
-        ownKeys = Object.getOwnPropertyNames || function (o) {
-            var ar = [];
-            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
-            return ar;
-        };
-        return ownKeys(o);
-    };
-    return function (mod) {
-        if (mod && mod.__esModule) return mod;
-        var result = {};
-        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
-        __setModuleDefault(result, mod);
-        return result;
-    };
-})();
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.isAllOut = exports.maxWicketsFor = exports.teamLite = exports.buildMatchPayload = exports.MatchError = void 0;
 exports.emitMatchUpdate = emitMatchUpdate;
@@ -56,10 +23,7 @@ Object.defineProperty(exports, "buildMatchPayload", { enumerable: true, get: fun
 Object.defineProperty(exports, "teamLite", { enumerable: true, get: function () { return match_state_1.teamLite; } });
 const broadcast_1 = require("./broadcast");
 async function emitMatchUpdate(matchId) {
-    const payload = await (0, match_state_1.buildMatchPayload)(matchId);
-    await (0, broadcast_1.emitToRoom)(`match:${matchId}`, 'match:update', payload);
-    const summaries = await (0, match_state_1.buildMatchSummaries)();
-    await (0, broadcast_1.emitToRoom)('matches', 'matches:update', summaries);
+    return await syncAndEmit(matchId);
 }
 async function loadMatchWithInnings(matchId) {
     return db_1.db.match.findUnique({
@@ -190,6 +154,8 @@ async function startMatch(matchId, input) {
         throw new MatchError('Batting team needs at least 2 players');
     if (bowlingTeam.players.length < 1)
         throw new MatchError('Bowling team needs at least 1 player');
+    const mainUmpire = input.mainUmpire !== undefined ? input.mainUmpire : (match.mainUmpire ?? null);
+    const legUmpire = input.legUmpire !== undefined ? input.legUmpire : (match.legUmpire ?? null);
     await db_1.db.innings.create({
         data: {
             matchId,
@@ -200,11 +166,19 @@ async function startMatch(matchId, input) {
             currentStrikerId: strikerId,
             currentNonStrikerId: nonStrikerId,
             currentBowlerId: bowlerId,
+            mainUmpire,
+            legUmpire,
         },
     });
     await db_1.db.match.update({
         where: { id: matchId },
-        data: { status: 'LIVE', currentInnings: 1, startedAt: new Date() },
+        data: {
+            status: 'LIVE',
+            currentInnings: 1,
+            startedAt: new Date(),
+            ...(input.mainUmpire !== undefined ? { mainUmpire: input.mainUmpire } : {}),
+            ...(input.legUmpire !== undefined ? { legUmpire: input.legUmpire } : {}),
+        },
     });
     await emitMatchUpdate(matchId);
 }
@@ -232,6 +206,13 @@ async function startInnings2(matchId, input) {
         throw new MatchError('Openers must belong to the batting team');
     if (!bowlIds.has(bowlerId))
         throw new MatchError('Opening bowler must belong to the bowling team');
+    // Umpires switch after every innings! Previous leg umpire becomes main, previous main becomes leg.
+    const inn1Main = innings1.mainUmpire ?? match.mainUmpire ?? null;
+    const inn1Leg = innings1.legUmpire ?? match.legUmpire ?? null;
+    const switchedMain = inn1Leg;
+    const switchedLeg = inn1Main;
+    const finalMain = input.mainUmpire !== undefined ? input.mainUmpire : switchedMain;
+    const finalLeg = input.legUmpire !== undefined ? input.legUmpire : switchedLeg;
     await db_1.db.innings.create({
         data: {
             matchId,
@@ -242,11 +223,18 @@ async function startInnings2(matchId, input) {
             currentStrikerId: strikerId,
             currentNonStrikerId: nonStrikerId,
             currentBowlerId: bowlerId,
+            mainUmpire: finalMain,
+            legUmpire: finalLeg,
         },
     });
     await db_1.db.match.update({
         where: { id: matchId },
-        data: { status: 'LIVE', currentInnings: 2 },
+        data: {
+            status: 'LIVE',
+            currentInnings: 2,
+            mainUmpire: finalMain,
+            legUmpire: finalLeg,
+        },
     });
     await emitMatchUpdate(matchId);
 }
@@ -357,7 +345,7 @@ async function recordBall(matchId, input) {
             currentBowlerId: overComplete ? null : bowlerId,
         },
     });
-    await syncAndEmit(matchId);
+    return await syncAndEmit(matchId);
 }
 // ---------------------------------------------------------------------------
 // Undo last delivery
@@ -395,7 +383,7 @@ async function undoLastBall(matchId) {
     if (Object.keys(matchUpdate).length > 0) {
         await db_1.db.match.update({ where: { id: matchId }, data: matchUpdate });
     }
-    await syncAndEmit(matchId);
+    return await syncAndEmit(matchId);
 }
 async function applyAction(matchId, action, input = {}) {
     const match = await requireMatch(matchId);
@@ -434,12 +422,26 @@ async function applyAction(matchId, action, input = {}) {
                 throw new MatchError('Player must belong to the bowling team');
             if (ctx.live.overComplete && ctx.live.lastOverBowlerId === pid)
                 throw new MatchError('This bowler bowled the previous over');
-            const maxOvers = (0, cricket_1.maxOversPerBowler)(match.totalOvers);
+            const maxOvers = (0, cricket_1.maxOversPerBowler)(match.totalOvers, match.maxOversPerBowler);
+            const maxBowlersWithMax = match.maxBowlersWithMaxOvers !== undefined && match.maxBowlersWithMaxOvers !== null
+                ? Number(match.maxBowlersWithMaxOvers)
+                : null;
             const card = ctx.stats.bowling.find((b) => b.id === pid);
             const completeOvers = card ? Math.floor(card.legalBalls / 6) : 0;
             const partialBalls = card ? card.legalBalls % 6 : 0;
             if (partialBalls === 0 && completeOvers >= maxOvers)
                 throw new MatchError(`${maxOvers}-over limit reached for this bowler`);
+            if (maxBowlersWithMax !== null && partialBalls === 0 && completeOvers >= Math.max(1, maxOvers - 1)) {
+                let otherBowlersWithMaxCount = 0;
+                for (const b of ctx.stats.bowling) {
+                    if (b.id !== pid && Math.floor(b.legalBalls / 6) >= maxOvers) {
+                        otherBowlersWithMaxCount++;
+                    }
+                }
+                if (otherBowlersWithMaxCount >= maxBowlersWithMax) {
+                    throw new MatchError(`Only ${maxBowlersWithMax} bowler(s) can bowl ${maxOvers} overs. Quota already reached.`);
+                }
+            }
             await db_1.db.innings.update({ where: { id: ctx.innings.id }, data: { currentBowlerId: pid } });
             break;
         }
@@ -503,6 +505,69 @@ async function applyAction(matchId, action, input = {}) {
             }
             break;
         }
+        case 'END_MATCH': {
+            if (['COMPLETED', 'ABANDONED'].includes(match.status)) {
+                if (!match.endedAt) {
+                    await db_1.db.match.update({ where: { id: matchId }, data: { endedAt: new Date() } });
+                }
+                break;
+            }
+            const { teamA, teamB } = await requireSquads(match);
+            const nameOf = (id) => (id === teamA.id ? teamA.name : teamB.name);
+            // Mark in-progress innings as completed
+            const currentInn = match.innings.find((i) => i.status === 'IN_PROGRESS');
+            if (currentInn) {
+                await db_1.db.innings.update({ where: { id: currentInn.id }, data: { status: 'COMPLETED' } });
+            }
+            const inn1 = match.innings.find((i) => i.number === 1);
+            const inn2 = match.innings.find((i) => i.number === 2);
+            const stats1 = inn1
+                ? (0, cricket_1.computeInnings)({
+                    inningsId: inn1.id,
+                    number: 1,
+                    battingTeamId: inn1.battingTeamId,
+                    bowlingTeamId: inn1.bowlingTeamId,
+                    status: inn1.status,
+                    currentStrikerId: inn1.currentStrikerId,
+                    currentNonStrikerId: inn1.currentNonStrikerId,
+                    currentBowlerId: inn1.currentBowlerId,
+                }, inn1.balls.map(toBallData), (inn1.battingTeamId === teamA.id ? teamA.players : teamB.players).map(playerLite), (inn1.bowlingTeamId === teamA.id ? teamA.players : teamB.players).map(playerLite), match.totalOvers)
+                : null;
+            const stats2 = inn2
+                ? (0, cricket_1.computeInnings)({
+                    inningsId: inn2.id,
+                    number: 2,
+                    battingTeamId: inn2.battingTeamId,
+                    bowlingTeamId: inn2.bowlingTeamId,
+                    status: inn2.status,
+                    currentStrikerId: inn2.currentStrikerId,
+                    currentNonStrikerId: inn2.currentNonStrikerId,
+                    currentBowlerId: inn2.currentBowlerId,
+                }, inn2.balls.map(toBallData), (inn2.battingTeamId === teamA.id ? teamA.players : teamB.players).map(playerLite), (inn2.bowlingTeamId === teamA.id ? teamA.players : teamB.players).map(playerLite), match.totalOvers)
+                : null;
+            let resultText = match.resultText || 'Match concluded';
+            let winnerId = match.winnerId || null;
+            if (stats1 && stats2 && inn2) {
+                const battingTeam2 = inn2.battingTeamId === teamA.id ? teamA : teamB;
+                const res = (0, cricket_1.buildResultText)(stats1, stats2, battingTeam2.players.length, nameOf);
+                resultText = res.text;
+                winnerId = res.winnerId;
+            }
+            else if (stats1 && inn1) {
+                const batTeam = inn1.battingTeamId === teamA.id ? teamA : teamB;
+                resultText = `${batTeam.name} scored ${stats1.runs}/${stats1.wickets} in ${Math.floor(stats1.legalBalls / 6)}.${stats1.legalBalls % 6} ov`;
+            }
+            await db_1.db.match.update({
+                where: { id: matchId },
+                data: {
+                    status: 'COMPLETED',
+                    resultText,
+                    winnerId,
+                    endedAt: match.endedAt || new Date(),
+                },
+            });
+            break;
+        }
         case 'ABANDON': {
             if (['COMPLETED', 'ABANDONED'].includes(match.status))
                 throw new MatchError('Match is already finished');
@@ -515,11 +580,25 @@ async function applyAction(matchId, action, input = {}) {
         default:
             throw new MatchError('Unknown action');
     }
-    await syncAndEmit(matchId);
+    return await syncAndEmit(matchId);
 }
-/** Re-run the state machine and broadcast the fresh payload. */
+/** Re-run the state machine, broadcast real-time updates, and return the fresh payload. */
 async function syncAndEmit(matchId) {
-    const { syncMatchState } = await Promise.resolve().then(() => __importStar(require('./match-state')));
-    await syncMatchState(matchId);
-    await emitMatchUpdate(matchId);
+    await (0, match_state_1.syncMatchState)(matchId);
+    const payload = await (0, match_state_1.buildMatchPayload)(matchId);
+    if (!payload)
+        throw new MatchError('Match not found', 404);
+    // Real-time broadcast directly to match room with zero delay
+    void (0, broadcast_1.emitToRoom)(`match:${matchId}`, 'match:update', payload);
+    // Background tournament summaries broadcast (non-blocking)
+    void (async () => {
+        try {
+            const summaries = await (0, match_state_1.buildMatchSummaries)();
+            await (0, broadcast_1.emitToRoom)('matches', 'matches:update', summaries);
+        }
+        catch (err) {
+            console.error('[Broadcast matches:update error]', err);
+        }
+    })();
+    return payload;
 }

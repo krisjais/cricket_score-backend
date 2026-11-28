@@ -204,7 +204,14 @@ async function buildMatchPayload(matchId) {
     const { teamA, teamB } = await loadSquads(match);
     if (!teamA || !teamB)
         return null;
-    const stats = match.innings.map((inn) => (0, cricket_1.computeInnings)(inningsMeta(inn), inn.balls.map(toBallData), (inn.battingTeamId === teamA.id ? teamA.players : teamB.players).map(playerLite), (inn.bowlingTeamId === teamA.id ? teamA.players : teamB.players).map(playerLite), match.totalOvers));
+    const stats = match.innings.map((inn) => {
+        const computed = (0, cricket_1.computeInnings)(inningsMeta(inn), inn.balls.map(toBallData), (inn.battingTeamId === teamA.id ? teamA.players : teamB.players).map(playerLite), (inn.bowlingTeamId === teamA.id ? teamA.players : teamB.players).map(playerLite), match.totalOvers);
+        return {
+            ...computed,
+            mainUmpire: inn.mainUmpire ?? null,
+            legUmpire: inn.legUmpire ?? null,
+        };
+    });
     stats.sort((a, b) => a.number - b.number);
     const current = match.status === 'LIVE' || match.status === 'PAUSED'
         ? stats.find((s) => s.number === match.currentInnings && s.live) ?? null
@@ -214,7 +221,17 @@ async function buildMatchPayload(matchId) {
         const battingTeam = current.battingTeamId === teamA.id ? teamA : teamB;
         const bowlingTeam = current.bowlingTeamId === teamA.id ? teamA : teamB;
         const bowlerStats = new Map(current.bowling.map((b) => [b.id, b]));
-        const maxOvers = Math.max(1, Math.ceil(match.totalOvers / 5));
+        const maxOvers = (0, cricket_1.maxOversPerBowler)(match.totalOvers, match.maxOversPerBowler);
+        const maxBowlersWithMax = match.maxBowlersWithMaxOvers !== undefined && match.maxBowlersWithMaxOvers !== null
+            ? Number(match.maxBowlersWithMaxOvers)
+            : null;
+        let bowlersWithMaxCount = 0;
+        for (const b of current.bowling) {
+            if (Math.floor(b.legalBalls / 6) >= maxOvers) {
+                bowlersWithMaxCount++;
+            }
+        }
+        const maxQuotaFull = maxBowlersWithMax !== null && bowlersWithMaxCount >= maxBowlersWithMax;
         const lastOverBowlerId = current.live?.lastOverBowlerId ?? null;
         const atCrease = new Set([current.live?.strikerId, current.live?.nonStrikerId].filter(Boolean));
         const yetToBat = battingTeam.players
@@ -226,13 +243,21 @@ async function buildMatchPayload(matchId) {
             const legalBalls = st?.legalBalls ?? 0;
             const completeOvers = Math.floor(legalBalls / 6);
             const isCurrentBowler = p.id === (current.live?.bowlerId ?? '');
-            const limitReached = completeOvers >= maxOvers && legalBalls % 6 === 0;
+            const reachedMax = completeOvers >= maxOvers && legalBalls % 6 === 0;
+            const regularCap = Math.max(1, maxOvers - 1);
+            const reachedQuotaCap = maxQuotaFull && completeOvers >= regularCap && completeOvers < maxOvers && legalBalls % 6 === 0;
+            const limitReached = reachedMax || reachedQuotaCap;
             const consecutive = lastOverBowlerId !== null && p.id === lastOverBowlerId;
             let blockedReason = null;
-            if (limitReached)
+            if (reachedMax) {
                 blockedReason = `Over limit reached (${maxOvers} max)`;
-            else if (consecutive)
+            }
+            else if (reachedQuotaCap) {
+                blockedReason = `Limit reached (Only ${maxBowlersWithMax} bowler${maxBowlersWithMax === 1 ? '' : 's'} allowed ${maxOvers} overs)`;
+            }
+            else if (consecutive) {
                 blockedReason = 'Bowled the previous over';
+            }
             return {
                 id: p.id,
                 name: p.name,
@@ -284,6 +309,10 @@ async function buildMatchPayload(matchId) {
         id: match.id,
         format: match.format,
         totalOvers: match.totalOvers,
+        maxOversPerBowler: match.maxOversPerBowler ?? null,
+        maxBowlersWithMaxOvers: match.maxBowlersWithMaxOvers !== undefined ? match.maxBowlersWithMaxOvers : null,
+        mainUmpire: match.mainUmpire ?? null,
+        legUmpire: match.legUmpire ?? null,
         venue: match.venue,
         status: match.status,
         seasonId: match.seasonId ?? null,
@@ -354,6 +383,10 @@ async function buildMatchSummaries() {
             id: m.id,
             format: m.format,
             totalOvers: m.totalOvers,
+            maxOversPerBowler: m.maxOversPerBowler ?? null,
+            maxBowlersWithMaxOvers: m.maxBowlersWithMaxOvers !== undefined ? m.maxBowlersWithMaxOvers : null,
+            mainUmpire: m.mainUmpire ?? null,
+            legUmpire: m.legUmpire ?? null,
             venue: m.venue,
             status: m.status,
             seasonId: m.seasonId ?? null,
