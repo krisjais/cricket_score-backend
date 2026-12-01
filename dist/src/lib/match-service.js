@@ -15,6 +15,7 @@ exports.applyAction = applyAction;
  * payloads over Socket.IO so audience scoreboards update in real time.
  */
 const db_1 = require("./db");
+const stats_service_1 = require("./stats-service");
 const cricket_1 = require("./cricket");
 Object.defineProperty(exports, "isAllOut", { enumerable: true, get: function () { return cricket_1.isAllOut; } });
 Object.defineProperty(exports, "maxWicketsFor", { enumerable: true, get: function () { return cricket_1.maxWicketsFor; } });
@@ -372,16 +373,26 @@ async function undoLastBall(matchId) {
         inningsUpdate.status = 'IN_PROGRESS';
     await db_1.db.innings.update({ where: { id: innings.id }, data: inningsUpdate });
     const matchUpdate = {};
+    const wasCompleted = match.status === 'COMPLETED';
     if (reopen) {
         matchUpdate.status = 'LIVE';
         matchUpdate.resultText = null;
         matchUpdate.winnerId = null;
         matchUpdate.endedAt = null;
+        if (wasCompleted)
+            matchUpdate.scorecardStatus = 'DRAFT';
         if (match.currentInnings === 1)
             matchUpdate.target = null;
     }
     if (Object.keys(matchUpdate).length > 0) {
         await db_1.db.match.update({ where: { id: matchId }, data: matchUpdate });
+    }
+    if (reopen && wasCompleted) {
+        const existingStats = await db_1.PlayerMatchStat.find({ matchId }).select({ playerId: 1 }).lean();
+        if (existingStats.length > 0) {
+            await db_1.PlayerMatchStat.deleteMany({ matchId });
+            await (0, stats_service_1.rebuildCareerStatsForPlayers)(existingStats.map((s) => s.playerId)).catch((err) => console.error('[Undo Stats Rebuild Error]', err));
+        }
     }
     return await syncAndEmit(matchId);
 }
@@ -502,6 +513,11 @@ async function applyAction(matchId, action, input = {}) {
                     where: { id: matchId },
                     data: { status: 'COMPLETED', resultText: text, winnerId, endedAt: new Date() },
                 });
+                await (0, stats_service_1.verifyMatchAndSyncStats)(matchId, {
+                    type: 'SYSTEM',
+                    id: 'system',
+                    name: 'Match Completion Auto-Sync',
+                }).catch((err) => console.error('[Stats Auto-Sync Error]', err));
             }
             break;
         }
@@ -566,6 +582,11 @@ async function applyAction(matchId, action, input = {}) {
                     endedAt: match.endedAt || new Date(),
                 },
             });
+            await (0, stats_service_1.verifyMatchAndSyncStats)(matchId, {
+                type: 'SYSTEM',
+                id: 'system',
+                name: 'Match Completion Auto-Sync',
+            }).catch((err) => console.error('[Stats Auto-Sync Error]', err));
             break;
         }
         case 'ABANDON': {

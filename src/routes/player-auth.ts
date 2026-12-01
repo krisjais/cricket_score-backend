@@ -49,7 +49,11 @@ import {
   verifyOtpChallenge,
   verifyOtpProofToken,
 } from '../lib/player-auth'
-import { rebuildCareerStatsForPlayers, writeAuditLog } from '../lib/stats-service'
+import {
+  ensureCompletedMatchesSynced,
+  rebuildCareerStatsForPlayers,
+  writeAuditLog,
+} from '../lib/stats-service'
 import { purgeIfOrphanedPlayerUser } from '../lib/player-cleanup'
 import type { OtpChannel, OtpPurpose } from '../models'
 
@@ -691,6 +695,8 @@ router.get('/dashboard', async (req, res) => {
     const sess = await requirePlayer(req)
     if (!sess) return sendFail(res, 'Player authentication required', 401)
 
+    await ensureCompletedMatchesSynced()
+
     const [
       user,
       player,
@@ -732,7 +738,7 @@ router.get('/dashboard', async (req, res) => {
     if (!user || !player) return sendFail(res, 'Player not found', 404)
 
     let career = await PlayerCareerStat.findOne({ playerId: player._id }).lean()
-    if (!career) {
+    if (!career || (career.matches === 0 && (await PlayerMatchStat.exists({ playerId: player._id })))) {
       await rebuildCareerStatsForPlayers([player._id])
       career = await PlayerCareerStat.findOne({ playerId: player._id }).lean()
     }

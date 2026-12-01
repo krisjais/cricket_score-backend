@@ -15,7 +15,12 @@ import {
 import { requireAdmin } from '../lib/auth'
 import { sendOk, sendFail, unauthorized } from '../lib/api-utils'
 import { ensureActiveMembershipForPlayer } from '../lib/bootstrap'
-import { mergePlayersAndRecalculate, rebuildCareerStatsForPlayers, writeAuditLog } from '../lib/stats-service'
+import {
+  ensureCompletedMatchesSynced,
+  mergePlayersAndRecalculate,
+  rebuildCareerStatsForPlayers,
+  writeAuditLog,
+} from '../lib/stats-service'
 import {
   getActiveCaptaincy,
   getPlayerCaptaincyHistory,
@@ -111,8 +116,10 @@ router.get('/public/:playerCodeOrId', async (req, res) => {
       if (target) player = target
     }
 
+    await ensureCompletedMatchesSynced()
+
     let career = await PlayerCareerStat.findOne({ playerId: player._id }).lean()
-    if (!career) {
+    if (!career || (career.matches === 0 && (await PlayerMatchStat.exists({ playerId: player._id })))) {
       await rebuildCareerStatsForPlayers([player._id])
       career = await PlayerCareerStat.findOne({ playerId: player._id }).lean()
     }
@@ -300,8 +307,10 @@ router.get('/:id/career', async (req, res) => {
     }).lean()
     if (!player) return sendFail(res, 'Player not found', 404)
 
+    await ensureCompletedMatchesSynced()
+
     let career = await PlayerCareerStat.findOne({ playerId: player._id }).lean()
-    if (!career) {
+    if (!career || (career.matches === 0 && (await PlayerMatchStat.exists({ playerId: player._id })))) {
       await rebuildCareerStatsForPlayers([player._id])
       career = await PlayerCareerStat.findOne({ playerId: player._id }).lean()
     }

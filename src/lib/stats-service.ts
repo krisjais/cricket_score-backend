@@ -1076,11 +1076,54 @@ export async function correctMatchAndRecalculate(
   return { idempotent: false, matchId, scorecardStatus: 'CORRECTION_REQUIRED' }
 }
 
+let pendingCompletedSync: Promise<void> | null = null
+
+/**
+ * Ensures any COMPLETED match that is not yet VERIFIED (and not flagged CORRECTION_REQUIRED)
+ * has its PlayerMatchStat and PlayerCareerStat records synced.
+ * Deduplicates concurrent calls so multiple simultaneous requests don't race.
+ */
+export async function ensureCompletedMatchesSynced(): Promise<void> {
+  if (pendingCompletedSync) {
+    return pendingCompletedSync
+  }
+
+  pendingCompletedSync = (async () => {
+    try {
+      const unsynced = await Match.find({
+        status: 'COMPLETED',
+        scorecardStatus: { $nin: ['VERIFIED', 'CORRECTION_REQUIRED'] },
+      })
+        .select({ _id: 1 })
+        .sort({ matchDate: 1, createdAt: 1 })
+        .lean()
+
+      for (const m of unsynced) {
+        try {
+          await verifyMatchAndSyncStats(m._id, {
+            type: 'SYSTEM',
+            id: 'system',
+            name: 'Auto-sync Completed Match',
+          })
+        } catch (err) {
+          console.error(`[ensureCompletedMatchesSynced] Failed syncing match ${m._id}:`, err)
+        }
+      }
+    } finally {
+      pendingCompletedSync = null
+    }
+  })()
+
+  return pendingCompletedSync
+}
+
 export async function recalculateStats(
   targetPlayerId: string | null,
   actor: ActorInfo,
   reason = 'Manual recalculation requested by admin'
 ) {
+  await ensureCompletedMatchesSynced()
+
   return withMongoTransaction(async (session) => {
     const verifiedMatches = await Match.find({ status: 'COMPLETED', scorecardStatus: 'VERIFIED' })
       .sort({ matchDate: 1, createdAt: 1 })

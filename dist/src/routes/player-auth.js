@@ -586,6 +586,7 @@ router.get('/dashboard', async (req, res) => {
         const sess = await (0, player_auth_1.requirePlayer)(req);
         if (!sess)
             return (0, api_utils_1.sendFail)(res, 'Player authentication required', 401);
+        await (0, stats_service_1.ensureCompletedMatchesSynced)();
         const [user, player, memberships, teams, seasons, tournaments, verifiedMatches, activeMatches, awards, pendingClaims,] = await Promise.all([
             db_1.User.findById(sess.userId).lean(),
             db_1.Player.findById(sess.playerId).lean(),
@@ -616,7 +617,7 @@ router.get('/dashboard', async (req, res) => {
         if (!user || !player)
             return (0, api_utils_1.sendFail)(res, 'Player not found', 404);
         let career = await db_1.PlayerCareerStat.findOne({ playerId: player._id }).lean();
-        if (!career) {
+        if (!career || (career.matches === 0 && (await db_1.PlayerMatchStat.exists({ playerId: player._id })))) {
             await (0, stats_service_1.rebuildCareerStatsForPlayers)([player._id]);
             career = await db_1.PlayerCareerStat.findOne({ playerId: player._id }).lean();
         }

@@ -3,7 +3,8 @@
  * Every mutation re-syncs the match state machine and broadcasts fresh
  * payloads over Socket.IO so audience scoreboards update in real time.
  */
-import { db } from './db'
+import { db, PlayerMatchStat } from './db'
+import { rebuildCareerStatsForPlayers, verifyMatchAndSyncStats } from './stats-service'
 import {
   BallData,
   BallEventInput,
@@ -445,15 +446,26 @@ export async function undoLastBall(matchId: string): Promise<MatchStatePayload> 
   await db.innings.update({ where: { id: innings.id }, data: inningsUpdate })
 
   const matchUpdate: Record<string, unknown> = {}
+  const wasCompleted = match.status === 'COMPLETED'
   if (reopen) {
     matchUpdate.status = 'LIVE'
     matchUpdate.resultText = null
     matchUpdate.winnerId = null
     matchUpdate.endedAt = null
+    if (wasCompleted) matchUpdate.scorecardStatus = 'DRAFT'
     if (match.currentInnings === 1) matchUpdate.target = null
   }
   if (Object.keys(matchUpdate).length > 0) {
     await db.match.update({ where: { id: matchId }, data: matchUpdate })
+  }
+  if (reopen && wasCompleted) {
+    const existingStats = await PlayerMatchStat.find({ matchId }).select({ playerId: 1 }).lean()
+    if (existingStats.length > 0) {
+      await PlayerMatchStat.deleteMany({ matchId })
+      await rebuildCareerStatsForPlayers(existingStats.map((s) => s.playerId)).catch((err) =>
+        console.error('[Undo Stats Rebuild Error]', err)
+      )
+    }
   }
   return await syncAndEmit(matchId)
 }
@@ -595,6 +607,11 @@ export async function applyAction(
           where: { id: matchId },
           data: { status: 'COMPLETED', resultText: text, winnerId, endedAt: new Date() },
         })
+        await verifyMatchAndSyncStats(matchId, {
+          type: 'SYSTEM',
+          id: 'system',
+          name: 'Match Completion Auto-Sync',
+        }).catch((err) => console.error('[Stats Auto-Sync Error]', err))
       }
       break
     }
@@ -677,6 +694,11 @@ export async function applyAction(
           endedAt: match.endedAt || new Date(),
         },
       })
+      await verifyMatchAndSyncStats(matchId, {
+        type: 'SYSTEM',
+        id: 'system',
+        name: 'Match Completion Auto-Sync',
+      }).catch((err) => console.error('[Stats Auto-Sync Error]', err))
       break
     }
     case 'ABANDON': {

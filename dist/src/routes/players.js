@@ -124,8 +124,9 @@ router.get('/public/:playerCodeOrId', async (req, res) => {
             if (target)
                 player = target;
         }
+        await (0, stats_service_1.ensureCompletedMatchesSynced)();
         let career = await db_1.PlayerCareerStat.findOne({ playerId: player._id }).lean();
-        if (!career) {
+        if (!career || (career.matches === 0 && (await db_1.PlayerMatchStat.exists({ playerId: player._id })))) {
             await (0, stats_service_1.rebuildCareerStatsForPlayers)([player._id]);
             career = await db_1.PlayerCareerStat.findOne({ playerId: player._id }).lean();
         }
@@ -292,8 +293,9 @@ router.get('/:id/career', async (req, res) => {
         }).lean();
         if (!player)
             return (0, api_utils_1.sendFail)(res, 'Player not found', 404);
+        await (0, stats_service_1.ensureCompletedMatchesSynced)();
         let career = await db_1.PlayerCareerStat.findOne({ playerId: player._id }).lean();
-        if (!career) {
+        if (!career || (career.matches === 0 && (await db_1.PlayerMatchStat.exists({ playerId: player._id })))) {
             await (0, stats_service_1.rebuildCareerStatsForPlayers)([player._id]);
             career = await db_1.PlayerCareerStat.findOne({ playerId: player._id }).lean();
         }

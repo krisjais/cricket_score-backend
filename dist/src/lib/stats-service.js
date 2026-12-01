@@ -8,6 +8,7 @@ exports.rebuildCareerStatsForPlayers = rebuildCareerStatsForPlayers;
 exports.finalizeMatchScorecard = finalizeMatchScorecard;
 exports.verifyMatchAndSyncStats = verifyMatchAndSyncStats;
 exports.correctMatchAndRecalculate = correctMatchAndRecalculate;
+exports.ensureCompletedMatchesSynced = ensureCompletedMatchesSynced;
 exports.recalculateStats = recalculateStats;
 exports.mergePlayersAndRecalculate = mergePlayersAndRecalculate;
 const crypto_1 = require("crypto");
@@ -872,7 +873,46 @@ async function correctMatchAndRecalculate(matchId, updates, actor, reason) {
     });
     return { idempotent: false, matchId, scorecardStatus: 'CORRECTION_REQUIRED' };
 }
+let pendingCompletedSync = null;
+/**
+ * Ensures any COMPLETED match that is not yet VERIFIED (and not flagged CORRECTION_REQUIRED)
+ * has its PlayerMatchStat and PlayerCareerStat records synced.
+ * Deduplicates concurrent calls so multiple simultaneous requests don't race.
+ */
+async function ensureCompletedMatchesSynced() {
+    if (pendingCompletedSync) {
+        return pendingCompletedSync;
+    }
+    pendingCompletedSync = (async () => {
+        try {
+            const unsynced = await db_1.Match.find({
+                status: 'COMPLETED',
+                scorecardStatus: { $nin: ['VERIFIED', 'CORRECTION_REQUIRED'] },
+            })
+                .select({ _id: 1 })
+                .sort({ matchDate: 1, createdAt: 1 })
+                .lean();
+            for (const m of unsynced) {
+                try {
+                    await verifyMatchAndSyncStats(m._id, {
+                        type: 'SYSTEM',
+                        id: 'system',
+                        name: 'Auto-sync Completed Match',
+                    });
+                }
+                catch (err) {
+                    console.error(`[ensureCompletedMatchesSynced] Failed syncing match ${m._id}:`, err);
+                }
+            }
+        }
+        finally {
+            pendingCompletedSync = null;
+        }
+    })();
+    return pendingCompletedSync;
+}
 async function recalculateStats(targetPlayerId, actor, reason = 'Manual recalculation requested by admin') {
+    await ensureCompletedMatchesSynced();
     return (0, db_1.withMongoTransaction)(async (session) => {
         const verifiedMatches = await db_1.Match.find({ status: 'COMPLETED', scorecardStatus: 'VERIFIED' })
             .sort({ matchDate: 1, createdAt: 1 })
