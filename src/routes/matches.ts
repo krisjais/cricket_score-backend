@@ -39,14 +39,19 @@ const ACTIONS: MatchAction[] = [
 ]
 
 function cleanUmpire(val: any): { name: string; teamId: string | null; teamName: string | null; playerId: string | null } | null {
+  if (typeof val === 'string') {
+    const name = val.trim()
+    return name ? { name, teamId: null, teamName: null, playerId: null } : null
+  }
   if (!val || typeof val !== 'object') return null
   const name = typeof val.name === 'string' ? val.name.trim() : ''
   if (!name) return null
+  const teamId = typeof val.teamId === 'string' && val.teamId.trim() ? val.teamId.trim() : null
   return {
     name,
-    teamId: typeof val.teamId === 'string' && val.teamId.trim() ? val.teamId.trim() : null,
-    teamName: typeof val.teamName === 'string' && val.teamName.trim() ? val.teamName.trim() : null,
-    playerId: typeof val.playerId === 'string' && val.playerId.trim() ? val.playerId.trim() : null,
+    teamId,
+    teamName: teamId && typeof val.teamName === 'string' && val.teamName.trim() ? val.teamName.trim() : null,
+    playerId: teamId && typeof val.playerId === 'string' && val.playerId.trim() ? val.playerId.trim() : null,
   }
 }
 
@@ -394,10 +399,16 @@ router.post('/:id/start', async (req, res) => {
       if (umpireErr) return sendFail(res, umpireErr)
     }
 
+    const startInput = {
+      ...rawBody,
+      ...(mainUmpire !== undefined ? { mainUmpire } : {}),
+      ...(legUmpire !== undefined ? { legUmpire } : {}),
+    }
+
     if (match.status === 'INNINGS_BREAK') {
-      await startInnings2(id, rawBody)
+      await startInnings2(id, startInput)
     } else {
-      await startMatch(id, rawBody)
+      await startMatch(id, startInput)
     }
     return sendOk(res, await buildMatchPayload(id))
   } catch (e: any) {

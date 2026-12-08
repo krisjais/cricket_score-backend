@@ -20,7 +20,7 @@ export interface PlayerSession {
 
 export function normalizeEmail(raw?: string | null): string | null {
   if (!raw || typeof raw !== 'string') return null
-  const trimmed = raw.trim().toLowerCase()
+  const trimmed = raw.replace(/[\u200B-\u200D\uFEFF]/g, '').trim().toLowerCase()
   return trimmed || null
 }
 
@@ -447,7 +447,10 @@ export async function authenticatePlayerCredentials(
   rawIdentifier: string,
   password: string
 ): Promise<PlayerCredentialCheckResult> {
-  const trimmed = typeof rawIdentifier === 'string' ? rawIdentifier.trim() : ''
+  const trimmed =
+    typeof rawIdentifier === 'string'
+      ? rawIdentifier.replace(/[\u200B-\u200D\uFEFF]/g, '').trim()
+      : ''
   const trimmedPassword = typeof password === 'string' ? password.trim() : ''
   if (!trimmed || !trimmedPassword) {
     return { ok: false, status: 401, error: 'Identifier and password are required' }

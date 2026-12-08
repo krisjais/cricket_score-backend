@@ -36,7 +36,7 @@ exports.PLAYER_REFRESH_DAYS = 30;
 function normalizeEmail(raw) {
     if (!raw || typeof raw !== 'string')
         return null;
-    const trimmed = raw.trim().toLowerCase();
+    const trimmed = raw.replace(/[\u200B-\u200D\uFEFF]/g, '').trim().toLowerCase();
     return trimmed || null;
 }
 function normalizeMobile(raw) {
@@ -397,7 +397,9 @@ function sanitizePlayerUser(u) {
 }
 /** Verify player credentials by email, mobile, or player code and resolve their active Player profile. */
 async function authenticatePlayerCredentials(rawIdentifier, password) {
-    const trimmed = typeof rawIdentifier === 'string' ? rawIdentifier.trim() : '';
+    const trimmed = typeof rawIdentifier === 'string'
+        ? rawIdentifier.replace(/[\u200B-\u200D\uFEFF]/g, '').trim()
+        : '';
     const trimmedPassword = typeof password === 'string' ? password.trim() : '';
     if (!trimmed || !trimmedPassword) {
         return { ok: false, status: 401, error: 'Identifier and password are required' };
